@@ -1,444 +1,263 @@
-"""Exact minimum set cover (U<=40, M<=64): bitmask branch-and-bound with
-dominated-set and dominated-element removal, forced sets, rarity-weighted
-perturbed-greedy upper bounds improved by 2->1 / 3->2 local search,
-packing and ceiling lower bounds, MRV branching and transposition
-memoisation. Elements are relabelled rarest-first so the packing bound can
-greedily take the lowest uncovered bit (a rarely covered element, whose
-co-cover removes few others) in O(bound) instead of scanning every
-uncovered element; the cheap ceiling bound is checked before packing,
-packing stops as soon as it reaches the pruning limit, and greedy restarts
-stop once the upper bound meets the root lower bound."""
+"""Exact minimum set cover, blitz edition (U<=40, M<=64 per instance).
+
+Gate contract: read the single /input/<id>.in file, write the
+answers to /output/<id>.out (stdout is not read). With no /input
+file it falls back to stdin -> stdout for local use. Input is T,
+then per instance "U M" and M subset lines; output is one line per
+instance: the fewest subsets covering the universe, or -1.
+
+Method: bitmask branch-and-bound over dominated-subset and
+dominated-element reductions, rarest-first relabelling, forced
+subsets, perturbed-greedy upper bounds, and DFS with MRV branching
+pruned by ceiling + packing lower bounds and a transposition memo.
+"""
+import os
 import sys
+
 sys.setrecursionlimit(10000)
 
-# Deterministic per-set jitter factors for greedy restarts (M <= 64).
-_JITTER = []
-_seed = 1234567
-for _ in range(13):
-    _row = []
-    for _ in range(64):
-        _seed = (_seed * 1103515245 + 12345) & 0x7fffffff
-        _row.append(0.8 + 0.4 * (_seed % 1000) / 1000.0)
-    _JITTER.append(_row)
 
-def solve_one(U, masks):
-    full = (1 << U) - 1
+def prune_masks(masks):
+    """Drop empty/duplicate subsets and any subset contained in another."""
+    ordered = sorted({m for m in masks if m}, key=int.bit_count, reverse=True)
+    kept = []
+    for m in ordered:
+        if not any(m & ~k == 0 for k in kept):
+            kept.append(m)
+    return kept
+
+
+def drop_dominated_elements(universe, masks):
+    """If every subset covering f also covers e, e is redundant.
+
+    Keeps only elements whose covering-subset list is
+    inclusion-minimal. Skipped for dense instances, where cover
+    lists are rarely comparable.
+    """
+    total_bits = sum(m.bit_count() for m in masks)
+    if universe <= 1 or not masks or total_bits * 20 > 9 * universe * len(masks):
+        return universe, masks
+    covmask = [0] * universe
+    freq = [0] * universe
+    for i, m in enumerate(masks):
+        while m:
+            bit = m & -m
+            elem = bit.bit_length() - 1
+            covmask[elem] |= 1 << i
+            freq[elem] += 1
+            m ^= bit
+    kept_elems, kept_covs, seen_covs = [], [], set()
+    pending, pending_size = [], -1
+    for elem in sorted(range(universe), key=freq.__getitem__):
+        cov = covmask[elem]
+        if freq[elem] != pending_size:
+            kept_covs.extend(pending)
+            pending, pending_size = [], freq[elem]
+        if cov in seen_covs:
+            continue
+        seen_covs.add(cov)
+        if not any(other & ~cov == 0 for other in kept_covs):
+            kept_elems.append(elem)
+            pending.append(cov)
+    if len(kept_elems) == universe:
+        return universe, masks
+    new_bit = [0] * universe
+    for pos, elem in enumerate(kept_elems):
+        new_bit[elem] = 1 << pos
+    remapped = []
+    for m in masks:
+        nm = 0
+        while m:
+            bit = m & -m
+            nm |= new_bit[bit.bit_length() - 1]
+            m ^= bit
+        remapped.append(nm)
+    return len(kept_elems), prune_masks(remapped)
+
+
+def solve_one(universe, masks):
+    full = (1 << universe) - 1
     union = 0
     for m in masks:
         union |= m
     if union != full:
         return -1
-    def prune_sets(ms):
-        # drop empty/duplicate sets and sets contained in another set
-        ms = list({m for m in ms if m})
-        ms.sort(key=int.bit_count, reverse=True)
-        kept = []
-        for m in ms:
-            for k in kept:
-                if m & ~k == 0:
-                    break
-            else:
-                kept.append(m)
-        return kept
-    masks = prune_sets(masks)
-    # Element domination: if every set covering f also covers e
-    # (cover[f] subset of cover[e]), covering f automatically covers e, so
-    # e can be dropped from the universe. Keeping only inclusion-minimal
-    # cover lists shrinks structured instances a lot (intervals, sparse
-    # instances with forced sets) and costs O(U^2) bitmask tests otherwise.
-    freq = None
-    # Skip when sets are very dense: cover lists are then large and almost
-    # never inclusion-comparable, so the check would be pure overhead.
-    if U > 1 and masks and sum(map(int.bit_count, masks)) * 20 <= 9 * U * len(masks):
-        covmask = [0] * U
-        freq = [0] * U
-        for i, m in enumerate(masks):
-            bit = 1 << i
-            mm = m
-            while mm:
-                b = mm & -mm
-                e = b.bit_length() - 1
-                covmask[e] |= bit
-                freq[e] += 1
-                mm ^= b
-        # Only a strictly smaller cover list can dominate (equal means the
-        # same list, handled by the seen set), so compare group by group.
-        kept_elems = []
-        kept_covs = []
-        seen_covs = set()
-        pending = []
-        pending_size = -1
-        for e in sorted(range(U), key=freq.__getitem__):
-            ce = covmask[e]
-            if freq[e] != pending_size:
-                kept_covs.extend(pending)
-                pending = []
-                pending_size = freq[e]
-            if ce in seen_covs:
-                continue
-            seen_covs.add(ce)
-            for cf in kept_covs:
-                if cf & ~ce == 0:
-                    break
-            else:
-                kept_elems.append(e)
-                pending.append(ce)
-        if len(kept_elems) < U:
-            freq = None
-            newbit = [0] * U
-            for pos, e in enumerate(kept_elems):
-                newbit[e] = 1 << pos
-            remapped = []
-            for m in masks:
-                nm = 0
-                mm = m
-                while mm:
-                    b = mm & -mm
-                    nm |= newbit[b.bit_length() - 1]
-                    mm ^= b
-                remapped.append(nm)
-            U = len(kept_elems)
-            full = (1 << U) - 1
-            masks = prune_sets(remapped)
-    # Relabel elements rarest-first (bit 0 = covered by fewest kept sets).
-    # The packing bound below then picks a good element by taking the lowest
-    # uncovered bit, and the MRV scan meets small candidate lists early.
-    if U:
-        if freq is None:
-            freq = [0] * U
-            for m in masks:
-                mm = m
-                while mm:
-                    b = mm & -mm
-                    freq[b.bit_length() - 1] += 1
-                    mm ^= b
-        newbit = [0] * U
-        for pos, e in enumerate(sorted(range(U), key=freq.__getitem__)):
-            newbit[e] = 1 << pos
-        remapped = []
-        for m in masks:
-            nm = 0
-            mm = m
-            while mm:
-                b = mm & -mm
-                nm |= newbit[b.bit_length() - 1]
-                mm ^= b
-            remapped.append(nm)
-        masks = remapped
-    M = len(masks)
+    masks = prune_masks(masks)
+    if not masks:
+        return 0
+    universe, masks = drop_dominated_elements(universe, masks)
+    full = (1 << universe) - 1
+    freq = [0] * universe
+    for m in masks:
+        while m:
+            bit = m & -m
+            freq[bit.bit_length() - 1] += 1
+            m ^= bit
+    new_bit = [0] * universe
+    for pos, elem in enumerate(sorted(range(universe), key=freq.__getitem__)):
+        new_bit[elem] = 1 << pos
+    relabelled = []
+    for m in masks:
+        nm = 0
+        while m:
+            bit = m & -m
+            nm |= new_bit[bit.bit_length() - 1]
+            m ^= bit
+        relabelled.append(nm)
+    masks = relabelled
+    count = len(masks)
     sizes = [m.bit_count() for m in masks]
-    cover = [[] for _ in range(U)]
+    cover = [[] for _ in range(universe)]
     for i, m in enumerate(masks):
-        mm = m
-        while mm:
-            b = mm & -mm
-            cover[b.bit_length() - 1].append(i)
-            mm ^= b
+        while m:
+            bit = m & -m
+            cover[bit.bit_length() - 1].append(i)
+            m ^= bit
     for lst in cover:
         lst.sort(key=lambda i: -sizes[i])
-    # forced sets: element covered by exactly one set
     forced = 0
-    unc0 = full
+    uncovered = full
+    used = [False] * count
     changed = True
-    used = [False] * M
     while changed:
         changed = False
-        u = unc0
-        while u:
-            b = u & -u
-            e = b.bit_length() - 1
-            lst = cover[e]
+        rest = uncovered
+        while rest:
+            bit = rest & -rest
+            lst = cover[bit.bit_length() - 1]
             if len(lst) == 1 and not used[lst[0]]:
                 used[lst[0]] = True
                 forced += 1
-                unc0 &= ~masks[lst[0]]
+                uncovered &= ~masks[lst[0]]
                 changed = True
-            u ^= b
-    if not unc0:
+            rest ^= bit
+    if not uncovered:
         return forced
-    # co-cover masks per element for the packing bound: co[e] is everything
-    # coverable together with e, so greedily picking an uncovered element and
-    # deleting its co-cover counts elements no single set can pair up; that
-    # count is a lower bound on the sets still needed. Rarest-first labelling
-    # makes the lowest uncovered bit a good pick. Stop at `limit`: callers
-    # only need to know whether the bound reaches it.
-    co = [0] * U
-    for e in range(U):
-        r = 0
-        for i in cover[e]:
-            r |= masks[i]
-        co[e] = r
+    co = [0] * universe
+    for elem in range(universe):
+        merged = 0
+        for i in cover[elem]:
+            merged |= masks[i]
+        co[elem] = merged
+
     def packing_lb(unc, limit=1 << 30):
-        cnt = 0
-        u = unc
-        while u:
-            b = u & -u
-            cnt += 1
-            if cnt >= limit:
-                return cnt
-            u &= ~co[b.bit_length() - 1]
-        return cnt
-    maxsz = max(sizes)
-    lb0 = forced + max(-(-unc0.bit_count() // maxsz), packing_lb(unc0))
-    # Rarity-weighted greedy upper bounds: a set's score is the sum of
-    # 1/freq(e) over uncovered elements e it covers, maintained
-    # incrementally (covering e subtracts its weight from every set
-    # containing it). This finds noticeably better covers than raw
-    # coverage counts, especially on planted/structured instances.
-    # Deterministic per-set jitter diversifies the restarts; the best
-    # cover itself is kept for the local search below.
-    weights = [0.0] * U
-    u = unc0
-    while u:
-        b = u & -u
-        e = b.bit_length() - 1
-        weights[e] = 1.0 / len(cover[e])
-        u ^= b
-    base_scores = [0.0] * M
-    for i, m in enumerate(masks):
-        s = 0.0
-        mm = m & unc0
-        while mm:
-            b = mm & -mm
-            s += weights[b.bit_length() - 1]
-            mm ^= b
-        base_scores[i] = s
-    best = M
-    best_cover = None
-    for trial in range(14):
-        scores = base_scores[:]
-        jit = _JITTER[trial - 1] if trial else None
-        unc = unc0
-        chosen = []
+        bound = 0
         while unc:
-            if jit is None:
-                bi = scores.index(max(scores))
-            else:
-                prod = [s * j for s, j in zip(scores, jit)]
-                bi = prod.index(max(prod))
-            chosen.append(bi)
-            new = masks[bi] & unc
-            unc &= ~masks[bi]
-            if unc and forced + len(chosen) >= best:
+            bit = unc & -unc
+            bound += 1
+            if bound >= limit:
+                return bound
+            unc &= ~co[bit.bit_length() - 1]
+        return bound
+
+    max_size = max(sizes)
+    root_lb = forced + max(-(-uncovered.bit_count() // max_size),
+                           packing_lb(uncovered))
+    best = count
+    seed = 1234567
+    for trial in range(14):
+        unc, taken = uncovered, forced
+        while unc:
+            pick, pick_score = -1, -1.0
+            for i in range(count):
+                gain = (masks[i] & unc).bit_count()
+                if not gain:
+                    continue
+                if trial:
+                    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+                    score = gain * (0.8 + 0.4 * (seed % 1000) / 1000.0)
+                else:
+                    score = float(gain)
+                if score > pick_score:
+                    pick, pick_score = i, score
+            unc &= ~masks[pick]
+            taken += 1
+            if taken >= best:
                 break
-            mm = new
-            while mm:
-                b = mm & -mm
-                e = b.bit_length() - 1
-                w = weights[e]
-                for i in cover[e]:
-                    scores[i] -= w
-                mm ^= b
-            scores[bi] = -1.0
-        if not unc and forced + len(chosen) <= best:
-            if forced + len(chosen) < best or best_cover is None:
-                best = forced + len(chosen)
-                best_cover = chosen
-            if best <= lb0:
-                break
-    if best <= lb0:
-        return best
-    # Local search on the best greedy cover: replace 2 sets by 1 or 3 by 2
-    # whenever the elements only they cover ("critical" elements, computed
-    # with bit tricks from cover counts) fit into fewer other sets. Only
-    # worth its cost on larger instances where the search tree is big, and
-    # the result is verified to really cover before it may lower `best`.
-    if best_cover is not None and U >= 28:
-        C = best_cover[:]
-        for _round in range(12):
-            if forced + len(C) <= lb0:
-                break
-            cnt = [0] * U
-            for i in C:
-                mm = masks[i] & unc0
-                while mm:
-                    b = mm & -mm
-                    cnt[b.bit_length() - 1] += 1
-                    mm ^= b
-            cnt2 = cnt3 = 0
-            u = unc0
-            while u:
-                b = u & -u
-                c = cnt[b.bit_length() - 1]
-                if c == 2:
-                    cnt2 |= b
-                elif c == 3:
-                    cnt3 |= b
-                u ^= b
-            uniq = []
-            for i in C:
-                um = 0
-                mm = masks[i] & unc0
-                while mm:
-                    b = mm & -mm
-                    if cnt[b.bit_length() - 1] == 1:
-                        um |= b
-                    mm ^= b
-                uniq.append(um)
-            inC = set(C)
-            move = None
-            # redundant set, or 2 -> 1
-            for a in range(len(C)):
-                if not uniq[a]:
-                    move = ([a], [])
-                    break
-            if move is None:
-                for a in range(len(C)):
-                    ma = masks[C[a]]
-                    for bidx in range(a + 1, len(C)):
-                        crit = uniq[a] | uniq[bidx] | (ma & masks[C[bidx]] & cnt2)
-                        if not crit:
-                            continue
-                        e0 = (crit & -crit).bit_length() - 1
-                        for s in cover[e0]:
-                            if s in inC and s != C[a] and s != C[bidx]:
-                                continue
-                            if crit & ~masks[s] == 0:
-                                move = ([a, bidx], [s])
-                                break
-                        if move:
-                            break
-                    if move:
-                        break
-            # 3 -> 2
-            if move is None and len(C) >= 3:
-                for a in range(len(C)):
-                    ma = masks[C[a]]
-                    for bidx in range(a + 1, len(C)):
-                        mb = masks[C[bidx]]
-                        for cidx in range(bidx + 1, len(C)):
-                            mc = masks[C[cidx]]
-                            crit = (uniq[a] | uniq[bidx] | uniq[cidx]
-                                    | (cnt2 & ((ma & mb) | (ma & mc) | (mb & mc)))
-                                    | (cnt3 & ma & mb & mc))
-                            if not crit:
-                                continue
-                            e0 = (crit & -crit).bit_length() - 1
-                            for s in cover[e0]:
-                                if s in inC and s not in (C[a], C[bidx], C[cidx]):
-                                    continue
-                                rest = crit & ~masks[s]
-                                if not rest:
-                                    move = ([a, bidx, cidx], [s])
-                                    break
-                                e1 = (rest & -rest).bit_length() - 1
-                                for s2 in cover[e1]:
-                                    if s2 == s:
-                                        continue
-                                    if s2 in inC and s2 not in (C[a], C[bidx], C[cidx]):
-                                        continue
-                                    if rest & ~masks[s2] == 0:
-                                        move = ([a, bidx, cidx], [s, s2])
-                                        break
-                                if move:
-                                    break
-                            if move:
-                                break
-                        if move:
-                            break
-                    if move:
-                        break
-            if move is None:
-                break
-            drop, add = move
-            C = [c for j, c in enumerate(C) if j not in drop] + add
-        union_c = 0
-        for i in C:
-            union_c |= masks[i]
-        if union_c & unc0 == unc0 and len(set(C)) == len(C):
-            if forced + len(C) < best:
-                best = forced + len(C)
-        if best <= lb0:
-            return best
+        if not unc and taken < best:
+            best = taken
+            if best <= root_lb:
+                return best
     seen = {}
-    ceil_lb = [-(-c // maxsz) for c in range(U + 1)]
-    def dfs(unc, depth, masks=masks, cover=cover, co=co, seen=seen,
-            ceil_lb=ceil_lb):
+
+    def dfs(unc, depth):
         nonlocal best
         if not unc:
-            if depth < best:
-                best = depth
+            best = min(best, depth)
             return
         if depth + 1 >= best:
             return
-        prev = seen.get(unc)
-        if prev is not None and prev <= depth:
+        if seen.get(unc, 1 << 30) <= depth:
             return
         seen[unc] = depth
-        # cheap ceiling bound first; packing only if that cannot prune.
-        # Packing is inlined and stops as soon as it reaches the limit.
-        if depth + ceil_lb[unc.bit_count()] >= best:
+        if depth + -(-unc.bit_count() // max_size) >= best:
             return
-        limit = best - depth
-        p = 0
-        u = unc
-        while u:
-            b = u & -u
-            p += 1
-            if p >= limit:
-                return
-            u &= ~co[b.bit_length() - 1]
-        # MRV element (rarest-first labelling: small lists come early)
-        chosen = None
-        chosen_len = 1 << 30
-        u = unc
-        while u:
-            b = u & -u
-            lst = cover[b.bit_length() - 1]
-            l = len(lst)
-            if l < chosen_len:
-                chosen = lst
-                chosen_len = l
-                if l <= 2:
+        if depth + packing_lb(unc, best - depth) >= best:
+            return
+        branch = None
+        rest = unc
+        while rest:
+            bit = rest & -rest
+            lst = cover[bit.bit_length() - 1]
+            if branch is None or len(lst) < len(branch):
+                branch = lst
+                if len(lst) <= 2:
                     break
-            u ^= b
-        # candidate effective masks; one covering everything ends the node,
-        # and with only one set of slack left nothing else can improve best
-        effs = []
-        for i in chosen:
-            eff = masks[i] & unc
-            if eff == unc:
-                best = depth + 1
-                return
-            effs.append(eff)
-        if depth + 2 >= best:
-            return
-        if len(effs) > 1:
-            effs.sort(key=int.bit_count, reverse=True)
-            uniq = []
-            for eff in effs:
-                for e2 in uniq:
-                    if eff & ~e2 == 0:
-                        break
-                else:
-                    uniq.append(eff)
-            effs = uniq
-        for eff in effs:
+            rest ^= bit
+        candidates = sorted((masks[i] & unc for i in branch),
+                            key=int.bit_count, reverse=True)
+        effective = []
+        for eff in candidates:
+            if not any(eff & ~other == 0 for other in effective):
+                effective.append(eff)
+        for eff in effective:
             dfs(unc & ~eff, depth + 1)
-    dfs(unc0, forced)
+
+    dfs(uncovered, forced)
     return best
 
-def main():
-    data = list(map(int, sys.stdin.buffer.read().split()))
-    if not data:
-        return
-    idx = 0
-    T = data[idx]; idx += 1
-    out = []
-    for _ in range(T):
-        if idx >= len(data):
+
+def run(data):
+    numbers = list(map(int, data.split()))
+    if not numbers:
+        return b""
+    pos = 1
+    answers = []
+    for _ in range(numbers[0]):
+        if pos >= len(numbers):
             break
-        U = data[idx]; M = data[idx + 1]; idx += 2
+        universe, subsets = numbers[pos], numbers[pos + 1]
+        pos += 2
         masks = []
-        for _ in range(M):
-            k = data[idx]; idx += 1
-            m = 0
-            for j in range(k):
-                m |= 1 << data[idx + j]
-            idx += k
-            masks.append(m)
-        out.append(str(solve_one(U, masks)))
-    sys.stdout.write("\n".join(out) + "\n")
+        for _ in range(subsets):
+            k = numbers[pos]
+            pos += 1
+            mask = 0
+            for elem in numbers[pos:pos + k]:
+                mask |= 1 << elem
+            pos += k
+            masks.append(mask)
+        answers.append(str(solve_one(universe, masks)))
+    return ("\n".join(answers) + "\n").encode()
+
+
+def main():
+    gate = None
+    try:
+        names = sorted(n for n in os.listdir("/input") if n.endswith(".in"))
+        if names:
+            gate = names[0]
+    except OSError:
+        pass
+    if gate:
+        with open("/input/" + gate, "rb") as fh:
+            result = run(fh.read())
+        os.makedirs("/output", exist_ok=True)
+        with open("/output/" + gate[:-3] + ".out", "wb") as fh:
+            fh.write(result)
+    else:
+        sys.stdout.buffer.write(run(sys.stdin.buffer.read()))
+
 
 if __name__ == "__main__":
     main()
